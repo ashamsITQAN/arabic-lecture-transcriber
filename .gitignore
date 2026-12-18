@@ -1,0 +1,11 @@
+# Downloaded on first run - never committed
+python/
+models/
+.hf-download/
+.setup-complete
+python-embed.zip
+
+# Outputs and leftovers
+*.part
+__pycache__/
+*.pyc

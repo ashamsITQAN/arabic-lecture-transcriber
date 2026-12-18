@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مُفرِّغ المحاضرات</title>
+<style>
+  :root {
+    --bg: #f4f2ee; --panel: #ffffff; --ink: #1d2320; --muted: #6b726e; --line: #e2dfd8;
+    --accent: #1f6f5c; --accent-ink: #ffffff; --accent-soft: #e3f0ec;
+    --warn: #a86400; --warn-soft: #fbf0de; --bad: #b3261e; --bad-soft: #fbe7e5;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.6 "Segoe UI", Tahoma, "Noto Naskh Arabic", sans-serif; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 26px; font-weight: 700; }
+  h1 small { display: block; font-size: 13px; color: var(--muted); font-weight: 400; }
+  .badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+           background: var(--panel); border: 1px solid var(--line); font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.gpu { background: #2e9e6e; } .dot.cpu { background: var(--warn); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+  h2 { margin: 0 0 12px; font-size: 16px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 10px;
+           padding: 8px 16px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; padding: 10px 20px; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.danger { color: var(--bad); }
+  button.small { padding: 3px 10px; font-size: 13px; border-radius: 8px; }
+  input[type=text] { font: inherit; flex: 1; min-width: 240px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; direction: ltr; text-align: left; }
+  select { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  label.chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px 24px; }
+  .settings > div { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+  .hint { color: var(--muted); font-size: 13px; }
+  .msg { margin-top: 10px; font-size: 14px; min-height: 1.4em; }
+  .note { background: var(--warn-soft); color: var(--warn); border-radius: 10px; padding: 8px 12px; margin-bottom: 12px; font-size: 14px; }
+  .note.bad { background: var(--bad-soft); color: var(--bad); }
+
+  #current .name { font-weight: 700; font-size: 17px; word-break: break-all; }
+  .bar { height: 14px; background: #ecebe6; border-radius: 999px; overflow: hidden; margin: 12px 0 8px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width .4s ease; }
+  .bar.paused > div { background: var(--warn); }
+  .bar.busy > div { width: 35% !important; animation: slide 1.4s ease-in-out infinite; opacity: .55; }
+  @keyframes slide { 0% { margin-right: -35%; } 100% { margin-right: 100%; } }
+  .stats { display: flex; gap: 22px; flex-wrap: wrap; color: var(--muted); font-size: 14px; }
+  .stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .pct { font-size: 28px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .live { margin-top: 14px; background: #faf9f6; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px;
+          max-height: 230px; overflow: auto; white-space: pre-wrap; font-size: 15px; line-height: 1.9; }
+  .live:empty { display: none; }
+
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 9px 6px; border-top: 1px solid var(--line); vertical-align: middle; }
+  td.file { word-break: break-all; }
+  td.file .folder { color: var(--muted); font-size: 12px; direction: ltr; text-align: right; }
+  .chip { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; white-space: nowrap; background: #eeece7; color: var(--muted); }
+  .chip.running { background: var(--accent-soft); color: var(--accent); }
+  .chip.done { background: var(--accent); color: #fff; }
+  .chip.error { background: var(--bad-soft); color: var(--bad); }
+  .chip.skipped, .chip.cancelled { background: var(--warn-soft); color: var(--warn); }
+  .mini { width: 90px; height: 6px; background: #ecebe6; border-radius: 9px; overflow: hidden; }
+  .mini > div { height: 100%; background: var(--accent); }
+  .err { color: var(--bad); font-size: 12px; }
+  .acts { white-space: nowrap; text-align: left; }
+  .empty { color: var(--muted); text-align: center; padding: 18px 0 6px; }
+  details { margin-top: 8px; } summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  pre.log { direction: ltr; text-align: left; font-size: 12px; background: #faf9f6; border-radius: 8px; padding: 8px; max-height: 200px; overflow: auto; }
+  .credit { margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--line); text-align: center; color: var(--muted); font-size: 14px; }
+  footer { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 13px; flex-wrap: wrap; gap: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>مُفرِّغ المحاضرات <small>تحويل المحاضرات الصوتية والمرئية إلى نص · Whisper large-v3</small></h1>
+    <span class="badge" id="devBadge"><span class="dot" id="devDot"></span><span id="devText">…</span></span>
+  </header>
+
+  <div id="notes"></div>
+
+  <section>
+    <h2>إضافة محاضرات</h2>
+    <div class="row">
+      <button class="primary" id="btnFiles">اختر المحاضرة المراد تفريغها</button>
+      <button id="btnFolder">تفريغ مجلد كامل</button>
+      <label class="chk"><input type="checkbox" id="setRecursive"> تضمين المجلدات الفرعية</label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <input type="text" id="pathInput" placeholder="أو الصق مسار ملف أو مجلد هنا، مثل D:\Lectures">
+      <button id="btnAddPath">إضافة</button>
+    </div>
+    <div class="msg" id="addMsg"></div>
+    <div class="hint">يُحفظ الملف النصي بجوار الملف الأصلي وبالاسم نفسه.</div>
+  </section>
+
+  <section>
+    <h2>الإعدادات</h2>
+    <div class="settings">
+      <div>اللغة
+        <select id="setLanguage">
+          <option value="ar">العربية</option>
+          <option value="auto">اكتشاف تلقائي</option>
+          <option value="en">الإنجليزية</option>
+        </select>
+      </div>
+      <div>المعالجة على
+        <select id="setDevice">
+          <option value="auto">تلقائي (كرت الشاشة إن وُجد)</option>
+          <option value="cuda">كرت الشاشة فقط</option>
+          <option value="cpu">المعالج فقط</option>
+        </select>
+      </div>
+      <div><label class="chk"><input type="checkbox" id="setTimestamps"> إضافة التوقيت قبل كل سطر</label></div>
+      <div><label class="chk"><input type="checkbox" id="setSrt"> إنشاء ملف ترجمة SRT أيضاً</label></div>
+      <div><label class="chk"><input type="checkbox" id="setSkip"> تخطّي الملفات التي لها ملف نصي سابق</label></div>
+    </div>
+    <div class="hint" style="margin-top:8px">تغيير اللغة أو المعالِج يسري من الملف التالي.</div>
+  </section>
+
+  <section id="current">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">العملية الحالية</h2>
+      <div class="row">
+        <button id="btnPause">إيقاف مؤقت</button>
+        <button class="danger" id="btnCancel">إلغاء الملف الحالي</button>
+        <button class="danger" id="btnCancelAll">إلغاء الكل</button>
+      </div>
+    </div>
+    <div id="curBody"><div class="empty">لا يوجد تفريغ جارٍ الآن.</div></div>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">قائمة الملفات <span class="hint" id="queueSummary"></span></h2>
+      <button class="small" id="btnClear">مسح المنتهية</button>
+    </div>
+    <table><tbody id="queue"></tbody></table>
+    <div class="empty" id="queueEmpty">لم تُضَف ملفات بعد.</div>
+  </section>
+
+  <footer>
+    <details><summary>سجل التشغيل</summary><pre class="log" id="log"></pre></details>
+    <button class="small danger" id="btnQuit">إغلاق البرنامج</button>
+  </footer>
+  <div class="credit">صنعة أحمد شمس · للتواصل: <span dir="ltr">itcmahmad@gmail.com</span></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const STATUS = { queued: "في الانتظار", running: "جارٍ", done: "تم", error: "خطأ", cancelled: "أُلغي", skipped: "تم تخطيه" };
+const STAGE = {
+  loading_model: "تحميل النموذج في الذاكرة… (قد يستغرق دقيقة في المرة الأولى)",
+  decoding: "قراءة الملف الصوتي…",
+  preparing: "تحليل الصوت وتحديد مواضع الكلام…",
+  transcribing: "التعرّف على الكلام",
+  paused: "متوقف مؤقتاً",
+  writing: "حفظ الملف النصي…",
+};
+let S = null, lastQueue = "", settingsLoaded = false, offline = false;
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST",
+    headers: { "X-Requested-With": "transcriber", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(path, opts);
+  return r.json();
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function hms(sec) {
+  if (sec == null || !isFinite(sec)) return "—";
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+}
+function say(text, bad) { const m = $("addMsg"); m.textContent = text; m.style.color = bad ? "var(--bad)" : "var(--accent)"; }
+function addResult(r, what) {
+  if (r.error) return say("حدث خطأ: " + r.error, true);
+  if (r.added) say(`أُضيف ${r.added} ملف إلى القائمة.`);
+  else if (r.ignored) say(`لم يُعثر على ملفات صوت أو فيديو في ${what}.`, true);
+  else say("");
+}
+
+$("btnFiles").onclick = async () => { say("نافذة اختيار الملفات مفتوحة…"); addResult(await api("/api/pick_files", {}), "الاختيار"); refresh(); };
+$("btnFolder").onclick = async () => { say("نافذة اختيار المجلد مفتوحة…"); addResult(await api("/api/pick_folder", {}), "المجلد"); refresh(); };
+$("btnAddPath").onclick = async () => {
+  const p = $("pathInput").value.trim(); if (!p) return;
+  const r = await api("/api/add_path", { path: p }); addResult(r, "هذا المسار"); if (r.added) $("pathInput").value = ""; refresh();
+};
+$("pathInput").onkeydown = (e) => { if (e.key === "Enter") $("btnAddPath").click(); };
+$("btnPause").onclick = async () => { await api(S && S.paused ? "/api/resume" : "/api/pause", {}); refresh(); };
+$("btnCancel").onclick = async () => { if (confirm("إلغاء تفريغ الملف الحالي؟ لن يُحفظ ما فُرِّغ منه.")) { await api("/api/cancel_current", {}); refresh(); } };
+$("btnCancelAll").onclick = async () => { if (confirm("إلغاء الملف الحالي وكل الملفات المنتظرة؟")) { await api("/api/cancel_all", {}); refresh(); } };
+$("btnClear").onclick = async () => { await api("/api/clear_finished", {}); refresh(); };
+$("btnQuit").onclick = async () => {
+  const busy = S && S.jobs.some((j) => j.status === "running" || j.status === "queued");
+  if (!confirm(busy ? "هناك تفريغ جارٍ أو ملفات منتظرة. إغلاق البرنامج سيوقفها. هل تريد الإغلاق؟" : "إغلاق البرنامج؟")) return;
+  try { await api("/api/shutdown", {}); } catch (e) {}
+  document.body.innerHTML = '<div class="wrap"><section><h2>أُغلق البرنامج.</h2><div class="hint">لتشغيله مرة أخرى افتح ملف التشغيل في مجلد البرنامج.</div></section><div class="credit">صنعة أحمد شمس · للتواصل: <span dir="ltr">itcmahmad@gmail.com</span></div></div>';
+  offline = true;
+};
+
+const settingIds = { setLanguage: "language", setDevice: "device", setTimestamps: "timestamps", setSrt: "srt", setSkip: "skip_existing", setRecursive: "recursive" };
+for (const [id, key] of Object.entries(settingIds)) {
+  $(id).onchange = (e) => api("/api/settings", { [key]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+}
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  await api("/api/" + b.dataset.act, { id: Number(b.dataset.id) }); refresh();
+});
+
+function render() {
+  // device badge
+  const dev = S.active_device;
+  $("devDot").className = "dot " + (dev === "cuda" ? "gpu" : dev === "cpu" ? "cpu" : (S.cuda ? "gpu" : "cpu"));
+  $("devText").textContent = dev === "cuda" ? "يعمل على كرت الشاشة: " + S.gpu
+    : dev === "cpu" ? `يعمل على المعالج (${S.cpu_threads} أنوية)`
+    : S.cuda ? "كرت الشاشة متاح: " + S.gpu : "لا يوجد كرت شاشة NVIDIA، سيُستخدم المعالج";
+
+  let notes = "";
+  if (!S.model_present) notes += '<div class="note bad">ملف النموذج غير موجود في مجلد models\\large-v3، فلا يمكن التفريغ. أغلق البرنامج وشغّل ملف التشغيل مرة أخرى ليُكمل تنزيله.</div>';
+  if (S.model_note) notes += `<div class="note">${esc(S.model_note)}</div>`;
+  $("notes").innerHTML = notes;
+
+  if (!settingsLoaded) {
+    for (const [id, key] of Object.entries(settingIds)) {
+      const el = $(id); if (el.type === "checkbox") el.checked = !!S.settings[key]; else el.value = S.settings[key];
+    }
+    settingsLoaded = true;
+  }
+
+  // current job
+  const cur = S.jobs.find((j) => j.status === "running");
+  const anyActive = !!cur || S.jobs.some((j) => j.status === "queued");
+  $("btnPause").textContent = S.paused ? "استئناف" : "إيقاف مؤقت";
+  $("btnPause").disabled = !anyActive && !S.paused;
+  $("btnCancel").disabled = !cur;
+  $("btnCancelAll").disabled = !anyActive;
+  if (cur) {
+    const total = S.jobs.filter((j) => j.status !== "cancelled" || j.id === cur.id).length;
+    const idx = S.jobs.filter((j) => j.status !== "cancelled").findIndex((j) => j.id === cur.id) + 1;
+    const pct = Math.floor((cur.progress || 0) * 100);
+    const stage = S.paused ? "paused" : cur.stage;
+    const busy = stage !== "transcribing" && stage !== "paused" && stage !== "writing";
+    $("curBody").innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-top:12px">
+        <div><div class="name">${esc(cur.name)}</div><div class="hint">${esc(STAGE[stage] || "…")}${total > 1 ? ` · الملف ${idx} من ${total}` : ""}</div></div>
+        <div class="pct">${busy ? "" : pct + "%"}</div>
+      </div>
+      <div class="bar ${S.paused ? "paused" : ""} ${busy ? "busy" : ""}"><div style="width:${pct}%"></div></div>
+      <div class="stats">
+        <span>المُفرَّغ: <b>${hms(cur.processed)}</b> من <b>${hms(cur.duration)}</b></span>
+        <span>الوقت المنقضي: <b>${hms(cur.elapsed)}</b></span>
+        <span>المتبقي تقريباً: <b>${hms(cur.eta)}</b></span>
+        <span>السرعة: <b>${cur.speed ? cur.speed.toFixed(1) + "×" : "—"}</b></span>
+        <span>على: <b>${cur.device === "cuda" ? "كرت الشاشة" : cur.device === "cpu" ? "المعالج" : "—"}</b></span>
+      </div>
+      <div class="live" id="live"></div>`;
+    const live = $("live"); live.textContent = cur.live || ""; live.scrollTop = live.scrollHeight;
+  } else {
+    $("curBody").innerHTML = `<div class="empty">${S.paused ? "البرنامج في وضع الإيقاف المؤقت. اضغط «استئناف»." : "لا يوجد تفريغ جارٍ الآن."}</div>`;
+  }
+
+  // queue (re-render only when something visible changed)
+  const view = S.jobs.map((j) => [j.id, j.status, j.status === "running" ? Math.floor(j.progress * 100) : 0, j.error, j.out, j.duration, j.elapsed && j.status !== "running" ? Math.round(j.elapsed) : 0]);
+  const key = JSON.stringify(view);
+  if (key !== lastQueue) {
+    lastQueue = key;
+    $("queueEmpty").style.display = S.jobs.length ? "none" : "";
+    $("queue").innerHTML = S.jobs.map((j) => {
+      let acts = "";
+      if (j.status === "done" || (j.status === "skipped" && j.out)) acts += `<button class="small" data-act="open" data-id="${j.id}">فتح النص</button> `;
+      acts += `<button class="small" data-act="reveal" data-id="${j.id}">إظهار في المجلد</button> `;
+      if (j.status === "error" || j.status === "cancelled") acts += `<button class="small" data-act="retry" data-id="${j.id}">إعادة</button> `;
+      if (j.status !== "running") acts += `<button class="small" data-act="remove" data-id="${j.id}" title="إزالة من القائمة">✕</button>`;
+      const extra = j.status === "running" ? `<div class="mini"><div style="width:${Math.floor(j.progress * 100)}%"></div></div>`
+        : j.status === "done" ? `<span class="hint">${hms(j.duration)} في ${hms(j.elapsed)}</span>` : "";
+      return `<tr>
+        <td class="file"><div>${esc(j.name)}</div><div class="folder">${esc(j.folder)}</div>${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}</td>
+        <td><span class="chip ${j.status}">${STATUS[j.status]}</span></td>
+        <td>${extra}</td>
+        <td class="acts">${acts}</td></tr>`;
+    }).join("");
+  }
+  const c = (s) => S.jobs.filter((j) => j.status === s).length;
+  $("queueSummary").textContent = S.jobs.length ? `— تم ${c("done")} · في الانتظار ${c("queued")}${c("error") ? " · أخطاء " + c("error") : ""}` : "";
+  $("log").textContent = S.logs.join("\n");
+}
+
+async function refresh() {
+  if (offline) return;
+  try {
+    S = await api("/api/state");
+    render();
+  } catch (e) {
+    $("notes").innerHTML = '<div class="note bad">انقطع الاتصال بالبرنامج. هل أُغلقت نافذته السوداء؟ شغّله مرة أخرى من ملف التشغيل.</div>';
+  }
+}
+refresh();
+setInterval(refresh, 700);
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+# Exact versions tested together on Windows 11 / Python 3.12.
+# av must stay below 19: faster-whisper 1.2.1 passes an argument that av 19 removed.
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+av==18.1.1
+onnxruntime==1.32.0
+numpy==2.5.5
+tokenizers==0.23.3
+huggingface_hub==2.8.0
+hf-xet==1.8.2
+anyio==4.16.0
+click==8.5.1
+colorama==0.4.6
+filelock==4.6.2
+flatbuffers==26.12.11
+fsspec==2026.9.0
+h11==0.16.0
+httpcore2==2.18.1
+httpx2==2.18.1
+idna==3.22
+packaging==26.4
+protobuf==7.37.0
+PyYAML==6.0.5
+tqdm==4.70.2
+truststore==0.10.5
+typing_extensions==4.16.0
