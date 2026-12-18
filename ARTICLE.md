@@ -4,6 +4,8 @@
 
 **أحمد شمس** · للتواصل: itcmahmad@gmail.com
 
+**[⬇️ تحميل البرنامج](https://github.com/ashamsITQAN/arabic-lecture-transcriber/archive/refs/heads/main.zip)** · [صفحة المشروع على GitHub](https://github.com/ashamsITQAN/arabic-lecture-transcriber)
+
 ---
 
 ## المشكلة: ساعات من التسجيلات، وساعات أطول من التفريغ
@@ -65,7 +67,7 @@
 
 ## البدء في دقائق
 
-1. حمّل المشروع من GitHub: زر **Code** ثم **Download ZIP**، وفُكّ الضغط في مجلد مساره بحروف إنجليزية، مثل `D:\ArabicTranscriber`.
+1. حمّل البرنامج من [رابط التحميل المباشر](https://github.com/ashamsITQAN/arabic-lecture-transcriber/archive/refs/heads/main.zip)، وفُكّ الضغط في مجلد مساره بحروف إنجليزية، مثل `D:\`.
 2. افتح **Start.bat**.
 3. في المرة الأولى انتظر اكتمال التنزيل: نحو 4.3 GB إن كان في جهازك كرت NVIDIA، ونحو 3.1 GB إن لم يكن.
 4. تُفتح الواجهة في المتصفح. اضغط **«اختر المحاضرة المراد تفريغها»**، أو **«تفريغ مجلد كامل»**.
