@@ -1,0 +1,7 @@
+# Speaker diarization (optional feature) - machines with an NVIDIA card.
+# Installed from the program's interface when the user enables the feature (about 2.5 GB).
+# torch for CUDA 12.6 comes from PyTorch's own index; everything else from PyPI.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.14.1+cu126
+pyannote.audio==4.2.0
+python-dotenv==1.2.4

@@ -8,10 +8,18 @@ Runs entirely from its own folder: portable Python in ../python, the model in
 
 Recognition runs in a child process so that pause (suspend the process) and
 cancel (kill it) take effect at once instead of after the current window.
+
+Optional speaker diarization (pyannote/speaker-diarization-3.1) runs in the same
+child process after transcription. Its libraries are installed only when the
+user enables the feature, and it needs a Hugging Face token (HF_TOKEN in the
+environment or in a .env file next to Start.bat).
 """
 import base64
+import bisect
 import ctypes
 import gc
+import importlib
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -33,6 +41,7 @@ MODEL_DIR = ROOT / "models" / "large-v3"
 SITE = ROOT / "python" / "Lib" / "site-packages"
 APP_ID = "arabic-transcriber"
 FIRST_PORT = int(os.environ.get("TRANSCRIBER_PORT") or 8765)
+DIAR_MODEL = "pyannote/speaker-diarization-3.1"
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -40,9 +49,10 @@ try:
 except Exception:
     pass
 
-# Offline only: the model is already in the folder.
-os.environ["HF_HUB_OFFLINE"] = "1"
+# Hugging Face downloads (only the pyannote models) stay inside the program folder.
+os.environ["HF_HOME"] = str(ROOT / "models" / "hf-cache")
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ["PYANNOTE_METRICS_ENABLED"] = "0"
 
 # Make the NVIDIA DLLs that ship inside the folder findable before ctranslate2 loads.
 for _sub in ("cublas", "cudnn", "cuda_nvrtc"):
@@ -63,16 +73,130 @@ MEDIA_EXTS = {
 }
 CREATE_NO_WINDOW = 0x08000000
 
+# Share of the progress bar given to each pyannote step (they run in this order).
+DIAR_STEPS = [("loading", 0.05), ("segmentation", 0.30), ("speaker_counting", 0.05),
+              ("embeddings", 0.55), ("discrete_diarization", 0.05)]
+TRANSCRIBE_SHARE = 0.8  # with diarization on: 80% transcription, 20% diarization
+
+
+def hf_token():
+    """HF_TOKEN from the environment, else from .env next to Start.bat. Never logged."""
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if tok:
+        return tok
+    for name in (".env", ".env.txt"):  # .env.txt: Notepad's habit of adding .txt
+        f = ROOT / name
+        if not f.is_file():
+            continue
+        try:
+            from dotenv import dotenv_values
+            tok = (dotenv_values(f, encoding="utf-8-sig").get("HF_TOKEN") or "").strip()
+        except ImportError:
+            for line in f.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                key, sep, val = line.partition("=")
+                if sep and key.strip().removeprefix("export ").strip() == "HF_TOKEN":
+                    tok = val.strip().strip('"').strip("'")
+        if not tok:  # a file holding just the bare key (hf_...) is accepted too
+            lines = [x.strip() for x in f.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                     if x.strip()]
+            if len(lines) == 1 and lines[0].startswith("hf_") and "=" not in lines[0]:
+                tok = lines[0]
+        if tok:
+            return tok
+    return ""
+
+
+def diarization_installed():
+    importlib.invalidate_caches()
+    try:
+        return (importlib.util.find_spec("torch") is not None
+                and importlib.util.find_spec("pyannote.audio") is not None)
+    except Exception:
+        return False
+
 
 # =====================================================================
-# Child process: holds the model and does the recognition.
+# Child process: holds the models and does the recognition.
 # =====================================================================
+_DIAR = {"pipe": None, "device": None}
+
+
+def _diarize(model, device, audio, cfg, resp_q):
+    """Run pyannote on the decoded audio. Returns [(start, end, raw_label), ...]."""
+    import numpy as np  # noqa: F401
+    if device == "cuda":
+        # Free the graphics card for pyannote: Whisper waits in normal memory.
+        model.model.unload_model(to_cpu=True)
+        gc.collect()
+    resp_q.put(("dstep", "loading", 0, 1))
+    try:
+        import torch
+        # Measured on an RTX 3070 Laptop: cuDNN made the speaker-embedding step ~6x slower
+        # (38 s vs 6 s for 86 s of audio). Whisper uses CTranslate2, so it is not affected.
+        torch.backends.cudnn.enabled = False
+        try:
+            from pyannote.audio.telemetry import set_telemetry_metrics
+            set_telemetry_metrics(False)
+        except Exception:
+            pass
+        from pyannote.audio import Pipeline
+
+        want = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
+        if _DIAR["pipe"] is None or _DIAR["device"] != want:
+            try:
+                pipe = Pipeline.from_pretrained(DIAR_MODEL, token=cfg["token"])
+            except Exception as e:
+                text = f"{type(e).__name__}: {e}"
+                gated = re.search(r"Access to model (\S+) is restricted", text)
+                if gated:
+                    repo = gated.group(1).rstrip(".")
+                    raise RuntimeError(
+                        f"يلزم قبول شروط النموذج {repo} على Hugging Face بنفس الحساب الذي أنشأت منه المفتاح: "
+                        f"افتح https://huggingface.co/{repo} واضغط زر الموافقة، ثم أعد المحاولة.")
+                if "401" in text or "Unauthorized" in text or "Invalid credentials" in text:
+                    raise RuntimeError("مفتاح Hugging Face (HF_TOKEN) غير صحيح أو منتهي. أنشئ مفتاحاً جديداً من نوع Read.")
+                if any(k in text for k in ("403", "Gated", "gated")):
+                    raise RuntimeError(
+                        "رفض Hugging Face الوصول إلى نماذج تمييز المتحدثين. تأكد من قبول شروط النماذج "
+                        "pyannote/speaker-diarization-3.1 وpyannote/segmentation-3.0 "
+                        "وpyannote/speaker-diarization-community-1 بنفس الحساب.")
+                if any(k in text for k in ("Connection", "connect", "resolve", "Timeout", "offline")):
+                    raise RuntimeError("تعذّر الاتصال بـ Hugging Face لتنزيل نماذج تمييز المتحدثين أول مرة. تحقق من الإنترنت.")
+                raise
+            if pipe is None:
+                raise RuntimeError("لم يُحمَّل نموذج تمييز المتحدثين. تأكد من قبول شروط النموذجين على Hugging Face.")
+            pipe.to(torch.device(want))
+            _DIAR["pipe"], _DIAR["device"] = pipe, want
+        resp_q.put(("dstep", "loading", 1, 1))
+
+        def hook(step_name, *args, **kwargs):
+            resp_q.put(("dstep", str(step_name), kwargs.get("completed") or 0, kwargs.get("total") or 0))
+
+        n = cfg["speakers"]
+        waveform = torch.from_numpy(audio).unsqueeze(0)  # (channel, time) float32, in memory: no FFmpeg needed
+        out = _DIAR["pipe"]({"waveform": waveform, "sample_rate": SR}, min_speakers=n, max_speakers=n, hook=hook)
+        ann = getattr(out, "exclusive_speaker_diarization", None)  # no overlaps: best for transcripts
+        if ann is None:
+            ann = getattr(out, "speaker_diarization", None)
+        if ann is None:
+            ann = out
+        return [(float(t.start), float(t.end), str(spk)) for t, _, spk in ann.itertracks(yield_label=True)]
+    finally:
+        if device == "cuda":
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            model.model.load_model()
+
+
 def worker_main(req_q, resp_q):
     from faster_whisper import WhisperModel
     from faster_whisper.audio import decode_audio
     import numpy as np
 
-    model = None
+    model, device = None, None
     while True:
         msg = req_q.get()
         kind = msg[0]
@@ -114,7 +238,7 @@ def worker_main(req_q, resp_q):
             resp_q.put(("loaded", device, note))
 
         elif kind == "run":
-            _, path, lang = msg
+            _, path, lang, diar = msg
             audio = None
             try:
                 with open(path, "rb") as fh:  # file object: safe with Arabic paths
@@ -123,24 +247,146 @@ def worker_main(req_q, resp_q):
                 resp_q.put(("duration", duration))
                 if duration < 0.5:
                     raise RuntimeError("لا يحتوي الملف على صوت يمكن قراءته")
-                segments, _info = model.transcribe(
+                segments, info = model.transcribe(
                     audio,
                     language=lang,
                     beam_size=5,
                     vad_filter=True,
                     vad_parameters={"min_silence_duration_ms": 500},
                     condition_on_previous_text=False,
+                    word_timestamps=bool(diar),  # speakers are assigned word by word
                 )
                 resp_q.put(("stage", "transcribing"))
                 for seg in segments:
-                    resp_q.put(("seg", seg.start, seg.end, seg.text.strip()))
-                resp_q.put(("done",))
+                    words = None
+                    if diar:
+                        words = [(float(w.start), float(w.end), w.word) for w in (seg.words or [])]
+                    resp_q.put(("seg", seg.start, seg.end, seg.text.strip(), words))
+                if diar:
+                    resp_q.put(("stage", "diarizing"))
+                    if diar["speakers"] == 1:
+                        turns = [(0.0, duration, "SPEAKER_00")]
+                    else:
+                        turns = _diarize(model, device, audio, diar, resp_q)
+                    resp_q.put(("turns", turns))
+                resp_q.put(("done", info.language))
             except Exception as e:
                 traceback.print_exc()
                 resp_q.put(("error", str(e) or repr(e)))
             finally:
                 audio = None
                 gc.collect()
+
+
+# =====================================================================
+# Speaker alignment (main process)
+# =====================================================================
+def speaker_label(n):
+    return f"المتحدث رقم {n}"
+
+
+def assign_speakers(words, turns):
+    """Give each word (start, end, text) the diarization speaker it overlaps most.
+
+    Returns a list of raw speaker labels, one per word.
+    """
+    if not turns:
+        return ["SPEAKER_00"] * len(words)
+    turns = sorted(turns)
+    starts = [t[0] for t in turns]
+    labels = []
+    for ws, we, _ in words:
+        i = bisect.bisect_left(starts, we)  # turns[:i] start before the word ends
+        best, best_ov = None, 0.0
+        for j in range(i - 1, max(-1, i - 40), -1):
+            ts, te, spk = turns[j]
+            ov = min(we, te) - max(ws, ts)
+            if ov > best_ov:
+                best, best_ov = spk, ov
+            if te < ws - 30:  # far behind: nothing earlier can overlap
+                break
+        if best is None:  # word falls in a gap: take the nearest turn
+            mid = (ws + we) / 2
+            cands = []
+            if i - 1 >= 0:
+                cands.append((abs(mid - turns[i - 1][1]), turns[i - 1][2]))
+            if i < len(turns):
+                cands.append((abs(turns[i][0] - mid), turns[i][2]))
+            best = min(cands)[1]
+        labels.append(best)
+    # Smoothing: a flip of at most 2 short words between the same speaker is noise.
+    n = len(labels)
+    k = 0
+    while k < n:
+        m = k
+        while m + 1 < n and labels[m + 1] == labels[k]:
+            m += 1
+        if 0 < k and m < n - 1 and labels[k - 1] == labels[m + 1] and (m - k + 1) <= 2 \
+                and (words[m][1] - words[k][0]) < 1.0:
+            for x in range(k, m + 1):
+                labels[x] = labels[k - 1]
+        k = m + 1
+    return labels
+
+
+def build_speaker_view(segs, turns):
+    """segs: [(start, end, text, words)], turns: diarization output.
+
+    Returns (paragraphs, segments_with_speakers, cues, ordered labels).
+    """
+    words = []
+    for s, e, text, ws in segs:
+        if ws:
+            words.extend((a, b, w) for a, b, w in ws if w.strip())
+        elif text:
+            words.append((s, e, " " + text))
+    raw = assign_speakers(words, turns)
+    # Number speakers by first appearance: the first voice heard is «المتحدث رقم 1».
+    order = {}
+    for r in raw:
+        if r not in order:
+            order[r] = speaker_label(len(order) + 1)
+    lab = [order[r] for r in raw]
+
+    paragraphs = []
+    for (ws, we, w), sp in zip(words, lab):
+        if paragraphs and paragraphs[-1]["speaker"] == sp:
+            p = paragraphs[-1]
+            p["end"] = we
+            p["text"] += w
+        else:
+            paragraphs.append({"speaker": sp, "start": ws, "end": we, "text": w})
+    for p in paragraphs:
+        p["text"] = re.sub(r"\s+", " ", p["text"]).strip()
+
+    # SRT cues: one speaker per cue, short enough to read.
+    cues = []
+    for (ws, we, w), sp in zip(words, lab):
+        c = cues[-1] if cues else None
+        if c and c["speaker"] == sp and we - c["start"] <= 6.0 and len(c["text"]) + len(w) <= 84 \
+                and ws - c["end"] <= 1.0:
+            c["end"] = we
+            c["text"] += w
+        else:
+            cues.append({"speaker": sp, "start": ws, "end": we, "text": w})
+    for c in cues:
+        c["text"] = re.sub(r"\s+", " ", c["text"]).strip()
+
+    # Whole segments get the speaker holding most of their words' time.
+    seg_out, k = [], 0
+    for s, e, text, ws in segs:
+        nw = len([1 for a, b, w in ws if w.strip()]) if ws else (1 if text else 0)
+        share = {}
+        for (a, b, _), sp in zip(words[k:k + nw], lab[k:k + nw]):
+            share[sp] = share.get(sp, 0.0) + (b - a)
+        k += nw
+        seg_out.append({"start": round(s, 2), "end": round(e, 2), "text": text,
+                        "speaker": max(share, key=share.get) if share else None})
+    turn_out = [{"speaker": order.get(spk, spk), "start": round(s, 2), "end": round(e, 2)}
+                for s, e, spk in sorted(turns)]
+    word_out = [{"start": round(a, 2), "end": round(b, 2), "word": w.strip(), "speaker": sp}
+                for (a, b, w), sp in zip(words, lab)]
+    return paragraphs, seg_out, cues, list(order.values()), turn_out, word_out
 
 
 # =====================================================================
@@ -206,6 +452,16 @@ def srt_time(sec):
     return f"{ms // 3600000:02d}:{ms % 3600000 // 60000:02d}:{ms % 60000 // 1000:02d},{ms % 1000:03d}"
 
 
+def diar_progress(step, completed, total):
+    base = 0.0
+    for name, share in DIAR_STEPS:
+        if name == step:
+            frac = (completed / total) if total else 0.0
+            return min(1.0, base + share * max(0.0, min(1.0, frac)))
+        base += share
+    return None
+
+
 class Engine:
     def __init__(self):
         self.lock = threading.RLock()
@@ -218,8 +474,11 @@ class Engine:
             "device": "auto",
             "timestamps": False,
             "srt": False,
+            "json": False,
             "skip_existing": True,
             "recursive": True,
+            "diarize": False,
+            "speakers": 3,
         }
         self.paused = False
         self.pause_t0 = 0.0
@@ -238,6 +497,8 @@ class Engine:
         self.gpu = gpu_name() if self.cuda_count else ""
         self.cpu_threads = max(1, (os.cpu_count() or 2) // 2)
         self.ctx = multiprocessing.get_context("spawn")
+        self.diar_installed = diarization_installed()
+        self.install = {"running": False, "line": "", "pct": None, "error": "", "done": False}
         threading.Thread(target=self._worker, daemon=True).start()
 
     # ---------- queue ----------
@@ -267,7 +528,7 @@ class Engine:
                     "id": self.next_id, "path": str(f), "name": f.name, "folder": str(f.parent),
                     "status": "queued", "stage": "", "progress": 0.0, "duration": 0.0, "processed": 0.0,
                     "elapsed": 0.0, "eta": None, "speed": None, "error": "", "out": "", "live": "",
-                    "device": "",
+                    "device": "", "diarize": False, "speakers_found": 0,
                 })
                 self.next_id += 1
                 added += 1
@@ -358,6 +619,18 @@ class Engine:
             return self.paused_total + (time.monotonic() - self.pause_t0 if self.paused else 0.0)
 
     # ---------- one file ----------
+    def _diar_config(self):
+        if not self.settings["diarize"]:
+            return None
+        if not diarization_installed():
+            raise RuntimeError("ميزة تمييز المتحدثين غير مثبتة. ثبّتها من قسم «تمييز المتحدثين» في الإعدادات، "
+                               "أو ألغِ اختيارها.")
+        tok = hf_token()
+        if not tok:
+            raise RuntimeError("لم يُعثر على مفتاح Hugging Face (HF_TOKEN). ضعه في ملف ‎.env‎ بجوار ملف التشغيل "
+                               "بهذا الشكل: HF_TOKEN=hf_... ثم أعد المحاولة. التفاصيل في قسم «تمييز المتحدثين».")
+        return {"speakers": int(self.settings["speakers"]), "token": tok}
+
     def _run(self, job):
         p = Path(job["path"])
         out_txt = p.with_suffix(".txt")
@@ -366,15 +639,18 @@ class Engine:
                 job.update(status="skipped", out=str(out_txt), progress=1.0)
                 log(f"Skipped (text exists): {p.name}")
                 return
+            diar = self._diar_config()
+            job["diarize"] = bool(diar)
             self._ensure_model(job)
             job["device"] = self.active_device
-            log(f"Start: {p}")
+            log(f"Start: {p}" + (f"  [speakers: {diar['speakers']}]" if diar else ""))
             lang = self.settings["language"]
             lang = None if lang in ("", "auto") else lang
             start, paused0 = time.monotonic(), self._paused_now()
+            share = TRANSCRIBE_SHARE if diar else 1.0
             job["stage"] = "decoding"
-            self.req_q.put(("run", str(p), lang))
-            duration, collected, live = 0.0, [], []
+            self.req_q.put(("run", str(p), lang, diar))
+            duration, collected, live, turns, detected = 0.0, [], [], None, lang
             while True:
                 msg = self._recv()
                 kind = msg[0]
@@ -383,32 +659,45 @@ class Engine:
                     job.update(duration=duration, stage="preparing")
                 elif kind == "stage":
                     job["stage"] = msg[1]
+                    if msg[1] == "diarizing":
+                        job.update(progress=share, eta=None, processed=duration, stage="diar_loading")
                 elif kind == "seg":
-                    _, s, e, text = msg
+                    _, s, e, text, words = msg
+                    if text or words:
+                        collected.append((s, e, text, words))
                     if text:
-                        collected.append((s, e, text))
                         live.append(f"[{hms(s)}] {text}")
                     active = (time.monotonic() - start) - (self._paused_now() - paused0)
                     processed = min(duration, e)
                     speed = processed / active if active > 0 else None
                     job.update(
                         processed=processed,
-                        progress=min(0.999, processed / duration) if duration else 0.0,
+                        progress=share * (min(0.999, processed / duration) if duration else 0.0),
                         elapsed=active,
                         speed=speed,
                         eta=((duration - processed) / speed) if speed else None,
                         live="\n".join(live[-12:]),
                     )
+                elif kind == "dstep":
+                    _, step, done_n, total_n = msg
+                    frac = diar_progress(step, done_n, total_n)
+                    if frac is not None:
+                        job.update(stage="diar_" + step, progress=share + (1 - share) * frac,
+                                   elapsed=(time.monotonic() - start) - (self._paused_now() - paused0))
+                elif kind == "turns":
+                    turns = msg[1]
                 elif kind == "error":
                     raise RuntimeError(msg[1])
                 elif kind == "done":
+                    detected = msg[1] or detected
                     break
             job["stage"] = "writing"
-            self._write_outputs(p, collected)
+            n_spk = self._write_outputs(p, collected, turns if diar else None, duration, detected)
             active = (time.monotonic() - start) - (self._paused_now() - paused0)
             job.update(status="done", progress=1.0, processed=duration, elapsed=active, eta=0,
-                       speed=duration / active if active > 0 else None, out=str(out_txt), stage="")
-            log(f"Done in {hms(active)}: {out_txt}")
+                       speed=duration / active if active > 0 else None, out=str(out_txt), stage="",
+                       speakers_found=n_spk)
+            log(f"Done in {hms(active)}: {out_txt}" + (f"  [{n_spk} speakers]" if diar else ""))
         except Cancelled:
             job.update(status="cancelled", stage="", eta=None)
             log(f"Cancelled: {p.name}")
@@ -416,30 +705,125 @@ class Engine:
             job.update(status="error", stage="", eta=None, error=str(e) or repr(e))
             log(f"Error in {p.name}: {e!r}")
 
-    def _write_outputs(self, src, segs):
+    @staticmethod
+    def _atomic_write(path, text):
+        tmp = path.with_name(path.name + ".part")
+        tmp.write_text(text, encoding="utf-8-sig")
+        os.replace(tmp, path)
+
+    def _write_outputs(self, src, segs, turns, duration, language):
+        """Write .txt (and .srt / .json if chosen). Returns the number of speakers labelled."""
+        st = self.settings
         out_txt = src.with_suffix(".txt")
-        if self.settings["timestamps"]:
-            body = "\n".join(f"[{hms(s)}] {t}" for s, e, t in segs)
+        n_spk = 0
+        if turns is not None:
+            paragraphs, seg_out, cues, speakers, turn_out, word_out = build_speaker_view(segs, turns)
+            n_spk = len(speakers)
+            if st["timestamps"]:
+                body = "\n\n".join(f"[{hms(p['start'])}] {p['speaker']}: {p['text']}" for p in paragraphs)
+            else:
+                body = "\n\n".join(f"{p['speaker']}: {p['text']}" for p in paragraphs)
+            srt_items = [(c["start"], c["end"], f"{c['speaker']}: {c['text']}") for c in cues]
         else:
-            paras, cur, last_end = [], [], None
-            for s, e, t in segs:
-                if cur and (s - last_end > 2.0 or sum(len(x) for x in cur) > 700):
+            paragraphs, speakers, turn_out, word_out = None, [], None, None
+            seg_out = [{"start": round(s, 2), "end": round(e, 2), "text": t} for s, e, t, _ in segs if t]
+            if st["timestamps"]:
+                body = "\n".join(f"[{hms(s)}] {t}" for s, e, t, _ in segs if t)
+            else:
+                paras, cur, last_end = [], [], None
+                for s, e, t, _ in segs:
+                    if not t:
+                        continue
+                    if cur and (s - last_end > 2.0 or sum(len(x) for x in cur) > 700):
+                        paras.append(" ".join(cur))
+                        cur = []
+                    cur.append(t)
+                    last_end = e
+                if cur:
                     paras.append(" ".join(cur))
-                    cur = []
-                cur.append(t)
-                last_end = e
-            if cur:
-                paras.append(" ".join(cur))
-            body = "\n\n".join(paras)
-        tmp = out_txt.with_name(out_txt.name + ".part")
-        tmp.write_text(body + "\n", encoding="utf-8-sig")
-        os.replace(tmp, out_txt)
-        if self.settings["srt"]:
-            out_srt = src.with_suffix(".srt")
-            blocks = [f"{i}\n{srt_time(s)} --> {srt_time(e)}\n{t}\n" for i, (s, e, t) in enumerate(segs, 1)]
-            tmp = out_srt.with_name(out_srt.name + ".part")
-            tmp.write_text("\n".join(blocks), encoding="utf-8-sig")
-            os.replace(tmp, out_srt)
+                body = "\n\n".join(paras)
+            srt_items = [(s, e, t) for s, e, t, _ in segs if t]
+        self._atomic_write(out_txt, body + "\n")
+        if st["srt"]:
+            blocks = [f"{i}\n{srt_time(s)} --> {srt_time(e)}\n{t}\n" for i, (s, e, t) in enumerate(srt_items, 1)]
+            self._atomic_write(src.with_suffix(".srt"), "\n".join(blocks))
+        if st["json"]:
+            data = {
+                "file": src.name,
+                "duration": round(duration, 2),
+                "language": language,
+                "model": "whisper-large-v3",
+                "diarization": turns is not None,
+                "speakers": speakers,
+                "segments": seg_out,
+            }
+            if paragraphs is not None:
+                data["paragraphs"] = [{**p, "start": round(p["start"], 2), "end": round(p["end"], 2)}
+                                      for p in paragraphs]
+                data["speaker_turns"] = turn_out
+                data["words"] = word_out
+            self._atomic_write(src.with_suffix(".json"), json.dumps(data, ensure_ascii=False, indent=2))
+        return n_spk
+
+    # ---------- diarization install ----------
+    def start_install(self):
+        with self.lock:
+            if self.install["running"]:
+                return
+            self.install = {"running": True, "line": "بدء التثبيت…", "pct": None, "error": "", "done": False}
+        threading.Thread(target=self._install, daemon=True).start()
+
+    def _install(self):
+        req = ROOT / ("requirements-diarization-gpu.txt" if self.cuda_count else "requirements-diarization-cpu.txt")
+        cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-warn-script-location",
+               "--no-cache-dir", "--only-binary=:all:", "--progress-bar", "raw", "-r", str(req)]
+        log("Installing speaker diarization: " + req.name)
+        current = ""
+        try:
+            if not req.is_file():
+                raise RuntimeError(f"الملف {req.name} غير موجود في مجلد البرنامج")
+            pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  creationflags=CREATE_NO_WINDOW)
+            tail = []
+            for raw in pr.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                m = re.match(r"Progress (\d+) of (\d+)", line)
+                if m:
+                    done_b, total_b = int(m.group(1)), int(m.group(2))
+                    with self.lock:
+                        self.install["pct"] = done_b / total_b if total_b else None
+                        self.install["line"] = f"تنزيل {current} ({done_b / 2**20:,.0f} من {total_b / 2**20:,.0f} MB)"
+                    continue
+                tail.append(line)
+                del tail[:-15]
+                m = re.match(r"Downloading (\S+)", line)
+                if m:
+                    current = m.group(1).split("/")[-1]
+                    if current.endswith(".whl"):
+                        current = current.split("-")[0]
+                with self.lock:
+                    if line.startswith("Installing collected packages"):
+                        self.install.update(line="تثبيت الحزم… (قد يستغرق دقائق)", pct=None)
+                    elif line.startswith("Collecting"):
+                        self.install.update(line="تجهيز: " + line.split()[1], pct=None)
+            rc = pr.wait()
+            if rc != 0:
+                raise RuntimeError("فشل التثبيت. تحقق من الإنترنت ثم أعد المحاولة.\n" + "\n".join(tail[-5:]))
+            self.diar_installed = diarization_installed()
+            if not self.diar_installed:
+                raise RuntimeError("انتهى التثبيت لكن تعذّر العثور على pyannote.audio")
+            with self.lock:
+                self.install.update(running=False, done=True, line="تم التثبيت.", pct=1.0)
+                idle = not any(j["status"] == "running" for j in self.jobs)
+            if idle:
+                self.kill_proc()  # next file starts a fresh child that sees the new packages
+            log("Speaker diarization installed.")
+        except Exception as e:
+            with self.lock:
+                self.install.update(running=False, error=str(e), pct=None)
+            log(f"Diarization install failed: {e!r}")
 
     # ---------- controls ----------
     def state(self):
@@ -457,6 +841,12 @@ class Engine:
                 "cpu_threads": self.cpu_threads,
                 "logs": self.logs[-30:],
                 "root": str(ROOT),
+                "diar": {
+                    "installed": self.diar_installed,
+                    "token": bool(hf_token()),
+                    "install": dict(self.install),
+                    "size": "2.5 GB" if self.cuda_count else "250 MB",
+                },
             }
 
     def pause(self):
@@ -505,7 +895,7 @@ class Engine:
             for j in self.jobs:
                 if j["id"] == jid and j["status"] in ("error", "cancelled", "done", "skipped"):
                     j.update(status="queued", progress=0.0, error="", live="", eta=None, stage="",
-                             processed=0.0, elapsed=0.0, speed=None)
+                             processed=0.0, elapsed=0.0, speed=None, speakers_found=0)
             self.cv.notify_all()
 
     def update_settings(self, new):
@@ -515,8 +905,13 @@ class Engine:
                     self.settings[k] = v
                 elif k == "device" and v in ("auto", "cuda", "cpu"):
                     self.settings[k] = v
-                elif k in ("timestamps", "srt", "skip_existing", "recursive"):
+                elif k in ("timestamps", "srt", "json", "skip_existing", "recursive", "diarize"):
                     self.settings[k] = bool(v)
+                elif k == "speakers":
+                    try:
+                        self.settings[k] = max(1, min(10, int(v)))
+                    except (TypeError, ValueError):
+                        pass
 
 
 ENGINE = None
@@ -632,6 +1027,10 @@ class Handler(BaseHTTPRequestHandler):
                 E.retry(int(body.get("id", 0)))
             elif path == "/api/settings":
                 E.update_settings(body)
+            elif path == "/api/install_diarization":
+                E.start_install()
+            elif path == "/api/open_folder":
+                os.startfile(str(ROOT))
             elif path in ("/api/open", "/api/reveal"):
                 target = next((j for j in E.jobs if j["id"] == int(body.get("id", 0))), None)
                 if target:
@@ -693,6 +1092,7 @@ def main():
     print(" Arabic Lecture Transcriber - Whisper large-v3")
     print(" Made by Ahmad Shams - itcmahmad@gmail.com")
     print(f" GPU: {ENGINE.gpu or 'none (CPU mode)'}")
+    print(f" Speaker diarization: {'installed' if ENGINE.diar_installed else 'not installed'}")
     print(f" Open: {url}")
     print(" Keep this window open while transcribing. Close it to quit.")
     print("=" * 60, flush=True)

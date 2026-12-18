@@ -1,0 +1,5 @@
+# Speaker diarization (optional feature) - machines without an NVIDIA card.
+# Installed from the program's interface when the user enables the feature (about 250 MB).
+torch==2.14.1
+pyannote.audio==4.2.0
+python-dotenv==1.2.4

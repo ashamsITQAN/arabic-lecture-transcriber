@@ -9,3 +9,7 @@ python-embed.zip
 *.part
 __pycache__/
 *.pyc
+
+# Hugging Face token - never committed
+.env
+.env.txt
